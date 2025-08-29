@@ -16,7 +16,7 @@ class User(BaseUsers):
         return check_password_hash(self.password_hash, password)
 
 
-class databaseUsers():
+class DatabaseUsers():
     def __init__(self):
         self.engine_users = create_engine(database_users)
         self.users = User.__table__
