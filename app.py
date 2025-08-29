@@ -1,96 +1,72 @@
-from flask import Flask, jsonify, request
 from database import Database
 from databaseUsers import databaseUsers, User
 from file_format import FileFormat
-from flask_httpauth import HTTPBasicAuth
-from werkzeug.security import generate_password_hash, check_password_hash
-from pydantic_file import register_important, add_homework_important
-from pydantic import ValidationError
+from werkzeug.security import generate_password_hash
+from pydantic_file import register_important, add_homework_important, only_user, lines
+from fastapi import FastAPI, Depends, HTTPException
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+import uvicorn
 
-app = Flask(__name__)
+app = FastAPI()
 db_homework = Database()
 db_users = databaseUsers()
 file = FileFormat()
-auth = HTTPBasicAuth()
+security = HTTPBasic()
 
-@auth.verify_password
-def verify_password(username, password):
-    user_data = db_users.search_user_by_username(username)
-    if not user_data:
-        return False
-    user = User(user_data[0], user_data[1], user_data[2])
-    if user.check_password(password):
-        return user
-    return False
+def get_current_user(credentials: HTTPBasicCredentials = Depends(security)): 
+    user = db_users.search_user_by_username(credentials.username)
+    if not user:
+        raise HTTPException(status_code=501,detail="Неверные учетные данные")
+    if not user.check_password(credentials.password):
+        raise HTTPException(
+            status_code=401, detail="Неверные учетные данные")
+    return user
 
-@auth.error_handler
-def unauthorized():
-    return jsonify({"error": "Требуется аутентификация"}), 401
 
-def check_user(username):
-    current_user = auth.current_user()
-    if current_user is None:
-        return False
-    if current_user.username == username:
-        return True
-    else:
-        return False
+def check_user_access(username, current_user):
+    if current_user.user_name != username:
+        raise HTTPException(status_code=403,detail="Доступ запрещен. Можно просматривать только свои данные")
 
-@app.route('/register', methods=['POST'])
-def register():
-    try:
-        register_important.model_validate(request.json)
-    except ValidationError as e:
-        return jsonify({"error": "Нужен username и password для регистрации"}), 400
-    data = request.get_json()
-    username = data['username']
-    password = data['password']
-    search_user = db_users.search_user_by_username(username) #ищет пользователя в базе
+@app.post('/register', status_code=201)
+async def register(register_data: register_important):
+    search_user = db_users.search_user_by_username(register_data.username)
     if search_user:
-        return jsonify({"error": "Пользователь уже существует"}), 409
-    password_hash = generate_password_hash(password)
-    registration = db_users.register_user(username, password_hash)
+        raise HTTPException(status_code=409, detail="Пользователь уже существует")
+    password_hash = generate_password_hash(register_data.password)
+    registration = db_users.register_user(register_data.username, password_hash) 
     if registration:
-        return jsonify({"message": "Пользователь успешно зарегистрирован"}), 201
-    return jsonify({"error": "Ошибка регистрации"}), 500
+        return {"message": "Пользователь успешно зарегистрирован"}
+    raise HTTPException(status_code=500, detail="Ошибка регистрации")
 
-@app.route('/login', methods=['POST'])
-def login():
-    try:
-        register_important.model_validate(request.json)
-    except ValidationError as e:
-        return jsonify({"error": "Нужен username и password для входа"}), 400
-    data = request.get_json()
-    username = data['username']
-    password = data['password']
-    user_data = db_users.search_user_by_username(username)
+@app.post('/login', status_code=200)
+def login(login_data: register_important):
+    user_data = db_users.search_user_by_username(login_data.username)
     if not user_data:
-        return jsonify({"error": "Пользователь не найден"}), 401
-    user = User(user_data[0], user_data[1], user_data[2])
-    if user.check_password(password):
-        return jsonify({
+        raise HTTPException(status_code=401,detail="Пользователь не найден")
+    user = User()
+    user.id = user_data[0]
+    user.user_name = user_data[1]
+    user.password_hash = user_data[2]
+    if user.check_password(login_data.password):
+        return {
             "message": "Успешный вход", 
             "user_id": user.id, 
-            "username": user.username
-        }), 200
+            "username": user.user_name
+            }
     else:
-        return jsonify({"error": "Неверные учетные данные"}), 401
+        raise HTTPException(status_code=401,detail="Неверные учетные данные")
 
-@app.route('/work', methods=['POST'])
-def add_house_work():
-    try:
-        add_homework_important.model_validate(request.json)
-    except ValidationError as e:
-        return jsonify({"error": "Нужен username и housework для добавления задания"}), 400
-    data = request.get_json()
-    db_homework.add_homework(data['username'], data['housework'])
-    return jsonify({'message': 'Задание добавлено'}), 201
+@app.post('/work', status_code=201)
+def add_house_work(homework_data: add_homework_important,
+    current_user: User = Depends(get_current_user)
+):
+    check_user_access(homework_data.username, current_user)
+    db_homework.add_homework(homework_data.username, homework_data.housework)
+    return {'message': 'Задание добавлено'}
 
-@app.route('/work/<username>', methods=['GET'])
-@auth.login_required
-def search_by_username(username):
-    if not check_user(username):
-        return jsonify({"error": "Доступ запрещен. Можно просматривать только свои данные"}), 403
+@app.get('/work/{username}', status_code=200)
+def search_by_username(username: only_user, current_user: User = Depends(get_current_user)):
+    check_user_access(username, current_user)
     
     tasks = db_homework.search_all(username)
     result = []
@@ -100,13 +76,26 @@ def search_by_username(username):
             'user_name': task[1],
             'house_work': task[2]
         })
-    return jsonify(result), 200
+    return result
 
-@app.route('/work/<username>/<query_housework>/search_by_housework', methods=['GET'])
-@auth.login_required
-def search_with_username_and_housework(username, query_housework):
-    if not check_user(username):
-        return jsonify({"error": "Доступ запрещен. Можно просматривать только свои данные"}), 403
+
+@app.get('/work/{username}', status_code=200)
+def search_by_username(username, current_user: User = Depends(get_current_user)):
+    check_user_access(username, current_user)
+    
+    tasks = db_homework.search_all(username)
+    result = []
+    for task in tasks:
+        result.append({
+            'id': task[0],
+            'user_name': task[1],
+            'house_work': task[2]
+        })
+    return result
+
+@app.get('/work/{username}/{query_housework}/search_by_housework', status_code=200)
+def search_with_username_and_housework(username, query_housework, current_user: User = Depends(get_current_user)):
+    check_user_access(username, current_user)
     tasks = db_homework.search_with_user_and_text(username, query_housework)
     result = []
     for task in tasks:
@@ -115,37 +104,30 @@ def search_with_username_and_housework(username, query_housework):
             'user_name': task[1],
             'house_work': task[2]
         })
-    return jsonify(result), 200
+    return result
 
 
-@app.route('/work/<username>/delete_all', methods=['POST'])
-@auth.login_required
-def delete_all_by_username(username):
-    if not check_user(username):
-        return jsonify({"error": "Доступ запрещен. Можно просматривать только свои данные"}), 403
+@app.post('/work/<username>/delete_all',status_code=200)
+def delete_all_by_username(username, current_user: User = Depends(get_current_user)):
+    check_user_access(username, current_user)
     db_homework.delete_all(username)
-    return jsonify({'message': 'Задания успешно удалены'}), 200
+    return {'message': 'Задания успешно удалены'}
 
 
-@app.route('/work/write_to_csv', methods=['POST'])
-def write_to_csv_ok():
-    data = request.get_json()  # читает данные
-    if not data or 'lines' not in data:
-        return jsonify({'error': 'Требуется lines для добавления в базу'}), 400
-    lines = data['lines']
+@app.post('/work/write_to_csv', status_code=201)
+def write_to_csv(lines:lines):
+    if not lines:
+        raise HTTPException(status_code=400,detail="Требуется lines для добавления в базу")
     file.write_to_csv(lines)
-    return jsonify({'message': 'Задание добавлено'}), 201
+    return {'message': 'Задание добавлено'}
 
 
-@app.route('/work/write_to_xlsx', methods=['POST'])
-def write_to_xlsx():
-    data = request.get_json()
-    if 'lines' not in data or not data:
-        return jsonify({'error': 'Требуется lines для добавления в базу'}), 400
-    lines = data['lines']
+@app.post('/work/write_to_xlsx', status_code= 201)
+def write_to_xlsx(lines: lines):
+    if not lines:
+        raise HTTPException(status_code=400,detail="Требуется lines для добавления в базу")
     file.write_to_xlsx(lines)
-    return jsonify({'message': 'Задание добавлено'}), 201
-
+    return {'message': 'Задание добавлено'}
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8000, debug=True)
+    uvicorn.run(app, host="0.0.0.0", port=8000)
